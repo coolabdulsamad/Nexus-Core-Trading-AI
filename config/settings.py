@@ -123,9 +123,13 @@ class GlobalConfig:
     # neighbor agreement); MEDIUM = the upper band of the normal population.
     QUALITY_STRONG = 0.156               # strong-evidence plateau floor
     QUALITY_MEDIUM = 0.10                # upper normal band
-    RISK_PCT_STRONG = 0.020              # 2.0% of slice risked on strong signals
-    RISK_PCT_MEDIUM = 0.010              # 1.0%
-    RISK_PCT_WEAK = 0.005                # 0.5%  (weak but tradable)
+    # v3.7.12 SCALE-UP PHASE 1 (2x): risk per trade doubled in every tier.
+    # GATED: 2 weeks of realized-PnL verification (v3.7.11 fill-based
+    # accounting) before any further increase. Do NOT raise above 2x
+    # without that evidence - size scales losses exactly as much as wins.
+    RISK_PCT_STRONG = 0.040              # 4.0% of slice risked on strong signals (2x)
+    RISK_PCT_MEDIUM = 0.020              # 2.0% (2x)
+    RISK_PCT_WEAK = 0.010                # 1.0% (2x)
     NOTIONAL_CAP_PCT = 0.75              # max notional per position, % of per-symbol capital
     NOTIONAL_CAP_ABS = 75000             # absolute $ cap per position
 
@@ -265,8 +269,11 @@ class GlobalConfig:
     # cannot bleed back. Target lowered 200 -> 100 (user: "no greedy") -
     # measured live week Oct 19-21: best intraday gain was ~+$140, so $100
     # actually fires on good days instead of never.
-    DAILY_PROFIT_TARGET_USD = 100.0
-    DAILY_LOSS_LIMIT_USD = 300.0
+    # v3.7.12 PHASE 1 rails: target 2x ($200). Loss limit is $400 by user
+    # decision (NOT 2x) - at 2x size one full stop-out ~= the daily limit,
+    # so one genuinely bad trade ends the day. Tighter on purpose.
+    DAILY_PROFIT_TARGET_USD = 200.0
+    DAILY_LOSS_LIMIT_USD = 400.0
 
     # v3.7.4 (user mandate: stop the bleed, small green days over big swings):
     # 1) Correlation clusters - one open position per cluster. GS+JPM and V+MA
