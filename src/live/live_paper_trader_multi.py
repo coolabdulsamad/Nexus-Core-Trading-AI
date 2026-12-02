@@ -193,6 +193,13 @@ TRAILING_STOP_DISTANCE = config.TRAILING_STOP_DISTANCE_ATR   # v3.6: 2.5 ATR (wa
 TRAILING_STOP_ENABLED = True
 
 MAX_SPREAD_PCT = 0.002
+# v3.7.13: crypto spread limit. The Dec-1 ETH phantom profit was a
+# wide-spread market fill (spread ate ~$176 of a ~$187 "win"). At 2x
+# size that cost doubles, so crypto is NO LONGER exempt from the
+# spread check: entries are skipped when the live full spread exceeds
+# this. 0.15% covers normal BTC/ETH conditions. Observed spreads are
+# logged on every crypto entry so the limit can be tuned from data.
+MAX_SPREAD_PCT_CRYPTO = 0.0015
 
 # ----- Counter-trend entries (v3.2) -----
 # The brain is mean-reverting: at highs it often says SELL while price is
@@ -269,7 +276,7 @@ COOLDOWN_BARS = config.COOLDOWN_BARS
 
 MAX_DATA_AGE_SECONDS = 7200       # 1h bars: accept up to 2h old (hourly cadence)
 
-TRADER_VERSION = "v3.7.11"
+TRADER_VERSION = "v3.7.13"
 
 # v3.7.7 (user mandate "check every second, close fast, close before the
 # bell"): a lightweight fast-watch thread checks the equity rails and every
@@ -1288,8 +1295,28 @@ class MultiSymbolPaperTrader:
         return qty
 
     def _spread_ok(self, symbol: str, price: float) -> bool:
+        # v3.7.13: crypto is no longer exempt. The Dec-1 ETH phantom profit
+        # was a wide-spread market fill - the spread is a real entry cost,
+        # and at 2x size it is twice as expensive. Stocks keep the old
+        # fail-open behavior; crypto fails CLOSED - if the spread cannot be
+        # measured, the entry is skipped rather than taken blind.
         if self._is_crypto(symbol):
-            return True
+            try:
+                from alpaca.data.requests import CryptoLatestQuoteRequest
+                q = self.crypto_data_client.get_crypto_latest_quote(
+                    CryptoLatestQuoteRequest(symbol_or_symbols=symbol))[symbol]
+                if q.ask_price and q.bid_price and q.ask_price > 0:
+                    spread_pct = (q.ask_price - q.bid_price) / q.ask_price
+                    if spread_pct > MAX_SPREAD_PCT_CRYPTO:
+                        logger.info(f"{symbol} entry skipped: crypto spread "
+                                    f"{spread_pct:.3%} > limit {MAX_SPREAD_PCT_CRYPTO:.2%}")
+                        return False
+                    logger.info(f"{symbol} crypto spread {spread_pct:.3%} ok "
+                                f"(limit {MAX_SPREAD_PCT_CRYPTO:.2%})")
+                    return True
+            except Exception as e:
+                logger.warning(f"{symbol} crypto spread check failed ({e}) - entry blocked")
+            return False
         try:
             from alpaca.data.requests import StockLatestQuoteRequest
             q = self.stock_data_client.get_stock_latest_quote(
@@ -1623,8 +1650,7 @@ class MultiSymbolPaperTrader:
             logger.warning(f"{symbol} entry aborted: invalid ATR ({atr})")
             return
         if not self._spread_ok(symbol, price):
-            logger.info(f"{symbol} entry skipped: spread wider than {MAX_SPREAD_PCT:.1%}")
-            return
+            return  # v3.7.13: reason logged inside _spread_ok (stock vs crypto limit)
 
         qty = self.calculate_position_size(symbol, price, atr, quality)
         if qty <= 0:
