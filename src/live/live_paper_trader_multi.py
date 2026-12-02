@@ -269,7 +269,7 @@ COOLDOWN_BARS = config.COOLDOWN_BARS
 
 MAX_DATA_AGE_SECONDS = 7200       # 1h bars: accept up to 2h old (hourly cadence)
 
-TRADER_VERSION = "v3.7.10"
+TRADER_VERSION = "v3.7.11"
 
 # v3.7.7 (user mandate "check every second, close fast, close before the
 # bell"): a lightweight fast-watch thread checks the equity rails and every
@@ -387,6 +387,7 @@ class MultiSymbolPaperTrader:
         self.flip_tightened = {s: False for s in self.all_symbols}
         self.active_orders: Dict[str, str] = {}
         self.close_fail_count = {s: 0 for s in self.all_symbols}
+        self._last_fill_price = {}   # v3.7.11: ACTUAL broker fill prices - the only honest money math
         self.last_order_error: Dict[str, str] = {}
         self._ghost_alerted: Dict[str, float] = {}
         self._runaway_alerted: Dict[str, float] = {}
@@ -637,6 +638,7 @@ class MultiSymbolPaperTrader:
         return False
 
     def _execute_order(self, symbol: str, side: OrderSide, qty: float, order_type_label: str) -> bool:
+        self._last_fill_price.pop(symbol, None)   # v3.7.11: a stale fill must never leak into PnL math
         try:
             req = MarketOrderRequest(
                 symbol=self._pos_key(symbol), qty=qty, side=side,
@@ -651,7 +653,17 @@ class MultiSymbolPaperTrader:
                     pass
                 logger.error(f"{symbol} {order_type_label} NOT FILLED")
                 return False
-            logger.info(f"{symbol} {order_type_label} filled: {qty} {side.value}")
+            # v3.7.11: capture the ACTUAL fill price. The signal/mark price is
+            # not money (2026-12-01 ETH: Polygon mark said +$187, the real
+            # Alpaca crypto fill paid +$10 - spread ate the rest).
+            try:
+                filled = self.trading_client.get_order_by_id(order.id)
+                if filled.filled_avg_price:
+                    self._last_fill_price[symbol] = float(filled.filled_avg_price)
+            except Exception:
+                pass
+            logger.info(f"{symbol} {order_type_label} filled: {qty} {side.value}"
+                        f" @ ${self._last_fill_price.get(symbol, 0.0):.4f}")
             self.last_order_error.pop(symbol, None)
             return True
         except Exception as e:
@@ -723,7 +735,13 @@ class MultiSymbolPaperTrader:
                     f"Last error: {self.last_order_error.get(symbol, '?')}. Check Alpaca NOW.")
             if not ok:
                 return False
-        price = self.get_latest_price(symbol)
+        # v3.7.11: PnL is computed from the ACTUAL fill price. Only if the
+        # fill price is truly unavailable (e.g. the broker-side liquidation
+        # fallback) do we fall back to the mark - and the report says so.
+        price = self._last_fill_price.get(symbol)
+        pnl_estimated = price is None
+        if price is None:
+            price = self.get_latest_price(symbol)
         if price is None:
             price = self.entry_price[symbol]
         pnl = (price - self.entry_price[symbol]) * qty \
@@ -768,9 +786,10 @@ class MultiSymbolPaperTrader:
         self._reset_position_state(symbol)
         self.cooldown[symbol] = COOLDOWN_BARS
         self._save_state()
+        est_note = " | ESTIMATED from mark price (fill price unavailable)" if pnl_estimated else ""
         send_telegram(
             f"{symbol} closed ({reason})\n"
-            f"PnL: ${pnl:+.2f} ({r_mult:+.1f}R) | held {hold_h:.1f}h\n"
+            f"PnL: ${pnl:+.2f} ({r_mult:+.1f}R) | held {hold_h:.1f}h | fill ${price:.4f}{est_note}\n"
             f"peak +{peak_atr:.1f} ATR, kept {keep_pct:.0f}% of peak", 'exit')
         return True
 
@@ -1650,25 +1669,33 @@ class MultiSymbolPaperTrader:
 
         self.in_position[symbol] = True
         self.position_side[symbol] = side
-        self.entry_price[symbol] = price
+        # v3.7.11: anchor the whole trade (entry, stops, TP, PnL) to the
+        # ACTUAL fill price, not the signal price - spread/slippage is real
+        # money, and it must be visible in the log.
+        fill = self._last_fill_price.get(symbol)
+        entry_px = fill or price
+        if fill and price and abs(fill - price) / price > 0.0005:
+            logger.info(f"{symbol} fill ${fill:.4f} vs signal ${price:.4f} "
+                        f"({(fill - price) / price * 1e4:+.0f} bps spread/slippage)")
+        self.entry_price[symbol] = entry_px
         self.position_qty[symbol] = actual_qty
-        self.highest_price[symbol] = price
-        self.lowest_price[symbol] = price
+        self.highest_price[symbol] = entry_px
+        self.lowest_price[symbol] = entry_px
         self.entry_bar_time[symbol] = datetime.now(timezone.utc)
 
-        self.stop_loss[symbol] = (price - STOP_ATR_MULT * atr) if side == 'LONG' else (price + STOP_ATR_MULT * atr)
+        self.stop_loss[symbol] = (entry_px - STOP_ATR_MULT * atr) if side == 'LONG' else (entry_px + STOP_ATR_MULT * atr)
         tp_distance = STOP_ATR_MULT * REWARD_RISK_RATIO * atr
-        self.take_profit[symbol] = (price + tp_distance) if side == 'LONG' else (price - tp_distance)
+        self.take_profit[symbol] = (entry_px + tp_distance) if side == 'LONG' else (entry_px - tp_distance)
 
         _reg, _sent, _n, _agree = self._parse_reason(reason)
         send_telegram(
             f"{symbol} {side} ENTRY\n"
-            f"Price: ${price:.2f} | Qty: {actual_qty}\n"
+            f"Price: ${entry_px:.2f} (actual fill) | Qty: {actual_qty}\n"
             f"SL: ${self.stop_loss[symbol]:.2f} | TP: ${self.take_profit[symbol]:.2f}\n"
             f"Quality: {quality:.2f} ({self._quality_tier(quality)}) | memory n={_n}\n"
             f"Analysis: regime={_reg or '?'} | sentiment={_sent:+.2f} | "
             f"vetoes passed: sentiment, regime, momentum, session-open", 'entry')
-        logger.info(f"{symbol} {side} entered @ {price:.2f} qty={actual_qty}")
+        logger.info(f"{symbol} {side} entered @ {entry_px:.2f} qty={actual_qty}")
         # v3.7.6: the disaster stop rests at the BROKER from second one -
         # protection no longer depends on this laptop staying alive.
         self._sync_server_stop(symbol)
